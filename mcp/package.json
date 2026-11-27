@@ -1,0 +1,22 @@
+{
+  "name": "albato-bundle-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "MCP server over the Albato bundles API",
+  "bin": { "albato-bundle-mcp": "src/server.mjs" },
+  "scripts": {
+    "test": "node --test",
+    "start": "node src/server.mjs",
+    "start:http": "node src/http.mjs",
+    "check": "node tools/check.mjs",
+    "check:http": "node tools/check-http.mjs",
+    "measure": "node tools/measure.mjs"
+  },
+  "dependencies": {
+    "@albato/mcp-core": "*",
+    "@modelcontextprotocol/sdk": "^1.0.0"
+  },
+  "engines": { "node": ">=20" }
+}

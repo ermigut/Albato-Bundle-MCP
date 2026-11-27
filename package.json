@@ -1,0 +1,13 @@
+{
+  "name": "albato-bundle-mcp-repo",
+  "private": true,
+  "license": "MIT",
+  "workspaces": ["core", "mcp"],
+  "scripts": {
+    "test": "npm test --workspaces --if-present",
+    "check": "npm run check -w mcp",
+    "check:http": "npm run check:http -w mcp",
+    "measure": "npm run measure -w mcp --",
+    "start": "npm start -w mcp"
+  }
+}

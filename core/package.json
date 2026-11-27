@@ -1,0 +1,25 @@
+{
+  "name": "@albato/mcp-core",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "Общее ядро MCP-серверов Albato: клиент API, токены, состояние, сборка сервера, удалённый режим",
+  "exports": {
+    "./access": "./access.mjs",
+    "./client": "./client.mjs",
+    "./env": "./env.mjs",
+    "./mcp": "./mcp.mjs",
+    "./remote": "./remote.mjs",
+    "./shape": "./shape.mjs",
+    "./state": "./state.mjs"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "express": "^5.2.1"
+  },
+  "engines": { "node": ">=20" }
+}
