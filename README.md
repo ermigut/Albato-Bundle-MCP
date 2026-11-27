@@ -34,8 +34,8 @@ MCP-клиенту, и модель сама работает со связка�
 ### 1. Поставить зависимости
 
 ```bash
-git clone <url репозитория> albato-bundle-mcp
-cd albato-bundle-mcp
+git clone https://github.com/ermigut/Albato-Bundle-MCP.git
+cd Albato-Bundle-MCP
 npm install
 ```
 
@@ -150,7 +150,7 @@ albato-bundles: проверка связки клиент — сервер — 
 **Claude Code:**
 
 ```bash
-claude mcp add --scope user albato-bundles -- node "/абсолютный/путь/albato-bundle-mcp/mcp/src/server.mjs"
+claude mcp add --scope user albato-bundles -- node "/абсолютный/путь/Albato-Bundle-MCP/mcp/src/server.mjs"
 ```
 
 `--scope user` подключает сервер во всех проектах. Без этого флага он будет доступен
@@ -168,13 +168,13 @@ claude mcp add --scope user albato-bundles -- node "/абсолютный/пут
   "mcpServers": {
     "albato-bundles": {
       "command": "node",
-      "args": ["/абсолютный/путь/albato-bundle-mcp/mcp/src/server.mjs"]
+      "args": ["/абсолютный/путь/Albato-Bundle-MCP/mcp/src/server.mjs"]
     }
   }
 }
 ```
 
-На Windows путь пишется через прямые слэши: `C:/Users/me/albato-bundle-mcp/mcp/src/server.mjs`.
+На Windows путь пишется через прямые слэши: `C:/Users/me/Albato-Bundle-MCP/mcp/src/server.mjs`.
 После правки конфига перезапусти клиент.
 
 Если токен удобнее держать в конфиге клиента, добавь рядом с `args` блок
