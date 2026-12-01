@@ -16,7 +16,7 @@
 
 import { applyPick, maskBody, maskHeaderLine, maskUrl, trim } from '@albato/mcp-core/shape';
 
-import { createCatalog } from './catalog.mjs';
+import { createAppChoices, createCatalog } from './catalog.mjs';
 import { HISTORY_DAYS, clampPeriod } from './period.mjs';
 import {
     bundleBrief, eventBrief, historicBrief, omit, periodLabel, sampleBrief, shorten, stepDetail, stepTree,
@@ -85,6 +85,7 @@ const has = (list, name) => Array.isArray(list) && list.includes(name);
 
 export const createTools = ({ client, state = null, tokenName = 'default', elicit = null, baseUrl = client?.baseUrl ?? 'https://api.albato.ru', sleep, exportDir = null }) => {
     const catalog = createCatalog(client);
+    const appChoices = createAppChoices(state);
 
     const scopeOr = async (args) => {
         const scope = await client.scopeFor(args);
@@ -554,14 +555,23 @@ export const createTools = ({ client, state = null, tokenName = 'default', elici
                     }, pick)),
                 };
 
-                // Несколько похожих приложений — выбор за человеком:
-                // модель не должна молча брать первое.
+                // Несколько похожих приложений — выбор за человеком: модель не должна молча брать
+                // первое или «самое подходящее» по своей проверке. Запоминаем варианты — create_steps
+                // не примет шаг такого приложения без chosenApps.
                 const found = out.apps.items;
                 if (found.length > 1)
                 {
+                    appChoices.offer(res.data.filter((p) => includeDeprecated || !p.deprecated).map((p) => ({
+                        appId: p.partnerId,
+                        title: p.title,
+                        ...(p.description ? { description: shorten(p.description, 120) } : {}),
+                    })));
                     out.apps.choose = `Подходящих приложений ${found.length}${out.apps.total > found.length ? ` (всего ${out.apps.total})` : ''}. ` +
-                        'Если человек не назвал приложение точно, покажи ему варианты с описанием и спроси, какое ' +
-                        'взять, — до create_steps. Не выбирай сам.';
+                        'Покажи человеку варианты с описанием и спроси, какое взять, — до create_steps. Сам не выбирай: ' +
+                        'ни первое, ни «лучшее» по подключениям или описанию. Без вопроса — только если человек назвал ' +
+                        'одно так, что другие не подходят (полное название вроде «Telegram bot (Альбато)»); просто ' +
+                        '«телеграм» — не такое. «Любой аккаунт / кред» — разрешение про подключение, не про приложение. ' +
+                        'create_steps примет шаги этих приложений только с chosenApps: [appId] — после ответа человека.';
                 }
             }
 
@@ -939,7 +949,7 @@ export const createTools = ({ client, state = null, tokenName = 'default', elici
         const res = await handlers.get_bundle_tree({ bundleId, checks: false });
         return res.ok ? res.data : null;
     };
-    const build = createBuildTools({ client, state, tokenName, elicit, scopeOr, explain, catalog, readTree });
+    const build = createBuildTools({ client, state, tokenName, elicit, scopeOr, explain, catalog, readTree, appChoices });
 
     // Маппинг; после записи отдаёт шаги так же, как get_steps.
     const readSteps = async (bundleId, ids) => {

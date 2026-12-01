@@ -69,3 +69,34 @@ export const createCatalog = (client) => {
         instruments: loadInstruments,
     };
 };
+
+/**
+ * Неоднозначный выбор приложения: search_catalog нашёл несколько похожих (два «Telegram»),
+ * и выбирать должен человек. Варианты запоминаются на сессию; create_steps не создаёт шаг
+ * такого приложения, пока его appId не пришёл в chosenApps — подсказки в ответе модель
+ * пропускает, а отказ сервера — нет.
+ */
+export const createAppChoices = (state) => {
+    const store = state ? (state.appChoices ??= new Map()) : new Map();
+
+    return {
+        /** Варианты из одной выдачи; уже выбранное человеком не сбрасывается. */
+        offer(alternatives)
+        {
+            for (const alt of alternatives)
+            {
+                const id = Number(alt.appId);
+                const prev = store.get(id);
+                store.set(id, { alternatives, chosen: prev?.chosen ?? false });
+            }
+        },
+
+        choose: (appIds = []) => { for (const id of appIds) { const e = store.get(Number(id)); if (e) e.chosen = true; } },
+
+        /** null — можно; иначе варианты, из которых человек ещё не выбрал. */
+        pending: (appId) => {
+            const e = store.get(Number(appId));
+            return e && !e.chosen ? e.alternatives : null;
+        },
+    };
+};

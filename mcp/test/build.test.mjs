@@ -27,7 +27,7 @@ const catalog = {
 };
 
 /** Связка в памяти, как её видит бэк: ветки, шаги с level, сдвиги при вставке. */
-const setup = ({ own = true, failOnType = null } = {}) => {
+const setup = ({ own = true, failOnType = null, partners = {} } = {}) => {
     let nextId = 1000;
     const bundle = { id: 50, title: 'Сборка', status: 3, steps: [] };
     const branches = [{ id: 1, parentBranchId: null, title: 'Default', condition: [] }];
@@ -42,6 +42,7 @@ const setup = ({ own = true, failOnType = null } = {}) => {
         workspaces: [{ id: 7, title: 'W', ownerId: 1, dateCreated: '2020', timezone: 0, spaces: [{ id: 70, title: 'S', bundles: [bundle] }] }],
         triggerActions: Object.fromEntries(Object.entries(CATALOG).map(([id, t]) => [id, { ...t, triggerActionId: Number(id) }])),
         instruments: INSTRUMENTS,
+        partners,
         extra: ({ path, u, init }) => {
             const body = init.body ? JSON.parse(init.body) : null;
             if (init.method !== 'GET') writes.push({ method: init.method, path, body });
@@ -292,4 +293,23 @@ test('credentialIndex: id подключения не уникален — св�
     assert.equal(index.check(194, 640), null);
     assert.match(index.check(38, 7), /другого приложения \(194\)/);
     assert.match(index.check(38, 999), /нет такого подключения/);
+});
+
+test('create_steps: приложение из нескольких похожих — только после выбора человека (chosenApps)', async () => {
+    const { handlers, bundle } = setup({ partners: { 10055: 'HubSpot', 10056: 'HubSpot CRM' } });
+
+    const found = await handlers.search_catalog({ query: 'hubspot' });
+    assert.match(found.data.apps.choose, /chosenApps/);
+
+    // Модель выбрала сама — сервер не пишет и называет варианты.
+    const refused = await handlers.create_steps({ bundleId: 50, steps: [{ type: 23011 }, { type: 555 }] });
+    assert.equal(refused.ok, false);
+    assert.match(refused.errors.join(' '), /«HubSpot» \(10055\).*«HubSpot CRM» \(10056\).*Человек не выбирал/);
+    assert.equal(bundle.steps.length, 0);
+
+    // Человек выбрал — проходит, и дальше выбор помнится.
+    const done = await handlers.create_steps({ bundleId: 50, steps: [{ type: 23011 }, { type: 555 }], chosenApps: [10055] });
+    assert.equal(done.ok, true);
+    const again = await handlers.create_steps({ bundleId: 50, steps: [{ type: 556 }] });
+    assert.equal(again.ok, true);
 });

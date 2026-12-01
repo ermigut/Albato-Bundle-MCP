@@ -71,7 +71,7 @@ export const credentialIndex = (list = []) => {
 
 const isRef = (value) => typeof value === 'string' && value.trim() !== '' && !/^\d+$/.test(value.trim());
 
-export const createBuildTools = ({ client, state, tokenName, elicit, scopeOr, explain, catalog, readTree }) => {
+export const createBuildTools = ({ client, state, tokenName, elicit, scopeOr, explain, catalog, readTree, appChoices = null }) => {
     const audit = (entry) => state?.audit?.write({ account: tokenName, ...entry });
     const remember = (kind, id) => state?.session?.record({ kind, id });
     const own = (bundleId) => Boolean(state?.session?.touched?.('bundle')?.has(String(bundleId)));
@@ -155,7 +155,8 @@ export const createBuildTools = ({ client, state, tokenName, elicit, scopeOr, ex
                 'целиком до записи; упала запись — созданное пачкой откатывается. Шаг: {type, after?, branchId?, ' +
                 'credentialId?, title?, ref?}; type — triggerActionId или id инструмента (search_catalog); ' +
                 'after — id шага или ref шага из этой же пачки, после которого встать; "start" — в начало ветки; ' +
-                'без after — в конец ветки (главной, если branchId нет). Порядок и ветки — describe {topic: "build"}.',
+                'без after — в конец ветки (главной, если branchId нет). Приложение, выбранное человеком из ' +
+                'нескольких похожих (apps.choose в search_catalog), — в chosenApps. Порядок и ветки — describe {topic: "build"}.',
             inputSchema: {
                 type: 'object',
                 properties: {
@@ -174,6 +175,11 @@ export const createBuildTools = ({ client, state, tokenName, elicit, scopeOr, ex
                                 ref: str('Метка, чтобы ссылаться на шаг в after следующих шагов'),
                             },
                         },
+                    },
+                    chosenApps: {
+                        type: 'array',
+                        items: { type: 'number' },
+                        description: 'appId, которые человек сам выбрал из похожих вариантов (apps.choose) — только после его ответа',
                     },
                     ...WRITE_FLAGS,
                 },
@@ -257,7 +263,7 @@ export const createBuildTools = ({ client, state, tokenName, elicit, scopeOr, ex
             });
         },
 
-        async create_steps({ bundleId, steps, dryRun = false, confirmed = false } = {})
+        async create_steps({ bundleId, steps, chosenApps = [], dryRun = false, confirmed = false } = {})
         {
             if (!Array.isArray(steps) || !steps.length) return fail('steps: нужен хотя бы один шаг');
             if (steps.length > MAX_STEP_OPS) return fail(`за вызов — до ${MAX_STEP_OPS} шагов, пришло ${steps.length}`);
@@ -309,6 +315,31 @@ export const createBuildTools = ({ client, state, tokenName, elicit, scopeOr, ex
 
             const plan = planSteps(steps, s, { catalog, credApp });
             if (plan.errors.length) return fail(...plan.errors.map((e) => `шаг #${e.index + 1}: ${e.error}`));
+
+            // Приложение из нескольких похожих — только по выбору человека (chosenApps).
+            if (appChoices)
+            {
+                if (Array.isArray(chosenApps)) appChoices.choose(chosenApps);
+                const unchosen = new Map();
+                for (const p of plan.items)
+                {
+                    const appId = catalog.triggerAction(p.type)?.partnerId;
+                    const alternatives = appId ? appChoices.pending(appId) : null;
+                    if (alternatives && !unchosen.has(Number(appId))) unchosen.set(Number(appId), { step: p, alternatives });
+                }
+                if (unchosen.size)
+                {
+                    return fail(
+                        ...[...unchosen].map(([appId, { step, alternatives }]) => {
+                            const self = alternatives.find((a) => Number(a.appId) === appId);
+                            return `шаг #${step.index + 1} (${step.name}): приложение «${self?.title ?? appId}» (${appId}) — одно из ` +
+                                `похожих: ${alternatives.map((a) => `«${a.title}» (${a.appId})`).join(', ')}. Человек не выбирал.`;
+                        }),
+                        'Покажи человеку варианты с описанием (search_catalog) и спроси, какое взять. «Любой аккаунт» — ' +
+                        'про подключение, не про приложение. После его ответа повтори с chosenApps: [appId]; сам не ставь.',
+                    );
+                }
+            }
 
             const preview = {
                 bundle: { id: s.bundle.id, title: s.bundle.title, status: label(BUNDLE_STATUS, s.bundle.status) },
