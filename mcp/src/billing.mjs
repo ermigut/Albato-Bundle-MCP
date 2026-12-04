@@ -12,7 +12,7 @@
  *   payments_report — отчёт об оплатах за период: по месяцам и по видам, неудачные списания.
  *   usage     — отчёт о расходе: сколько потратила каждая связка за период (по всем спейсам), доля,
  *               топ, сравнение с прошлым таким же периодом, аномалии (всплески по дням, дорогие запуски,
- *               холостые запуски, разовые исторические выгрузки). /bundle/stats/runs.
+ *               много ошибок, разовые исторические выгрузки). /bundle/stats/runs.
  *   recommend — подбор тарифа: расход транзакций по месяцам (/bundle/stats/runs во всех спейсах),
  *               прогноз текущего периода, активные связки и их приложения → стоимость каждого тарифа
  *               с перерасходом, что мешает и что теряется при переходе.
@@ -24,8 +24,10 @@
  * человека — он делает это в кабинете сам; ответы дают ссылку на тарифы в кабинете (tariffsUrl).
  *
  * Как тратятся транзакции (бэк): за каждый успешный шаг, у которого triggerActionId чётный
- * (TriggerAction::isAction — экшены и инструменты), 1 транзакция; массив — 1 на каждые начатые 1000
- * элементов (TrxHelper::calcDataTrx). Триггер и шаги с ошибкой не тратят. Операции — все шаги с триггером.
+ * (TriggerAction::isAction — экшены и инструменты, включая ветвление Branching), 1 транзакция; массив — 1 на
+ * каждые начатые 1000 элементов (TrxHelper::calcDataTrx). Триггер и шаги с ошибкой не тратят. Ветвление —
+ * 1 транзакция за запуск, сколько бы веток ни проверило, и выполняется одна ветка (сверено на связке с 9
+ * ветками: 3 запуска = 6 транзакций). Операции — все шаги с триггером.
  * Поэтому у новых связок (история — пара тестов) расход прогнозируем по структуре: действий на запуск ×
  * запусков в месяц, которые называет человек (expectedRuns), либо сценариями.
  */
@@ -59,15 +61,15 @@ export const TRX_METRIC = {
 
 /** Запас сверх нужного объёма, при котором тариф считаем «влезает». */
 export const HEADROOM = 0.1;
-/** Меньше запусков в месяц — у связки нет рабочей истории (тесты, только собрана). */
-export const THIN_RUNS = 30;
+/**
+ * Новая связка (моложе NEW_DAYS) считается по факту, только если уже потратила столько транзакций —
+ * иначе это тесты и первые запуски, и её объём спрашиваем у человека.
+ */
+export const NEW_ENOUGH_TRX = 300;
 /** Связка моложе — «новая»: её редкие запуски ещё ни о чём не говорят. */
 export const NEW_DAYS = 30;
-/**
- * Шаги, которые транзакций не тратят, хотя id чётный: ветвление (Branching, ALBATO_BRANCH_ROUTER) и
- * новый роутер (ALBATO_ROUTER_NEW) — common/models/Action.php, их же не считает console/controllers/TrxController.php.
- */
-export const NOT_BILLED = new Set([1068, 1064]);
+/** Ветвление Branching (Action::ALBATO_BRANCH_ROUTER): у связки с ним цена запуска считается по веткам. */
+export const BRANCHING = 1068;
 /** Сценарии «запусков в месяц на связку» для связок без истории, если человек объём не назвал. */
 export const SCENARIO_RUNS = [100, 500, 1000, 3000];
 /** Связок без истории в ответе — не больше. */
@@ -82,6 +84,8 @@ const BUNDLES_MAX_PAGES = 100;
 const MAX_STEPS_THIN = 300;
 const MAX_STEPS_ALL = 1000;
 const ID_CHUNK = 50;
+/** Связок с ветвлением, у которых дочитываем ветки (запрос на связку). */
+const MAX_BRANCHED = 50;
 
 /** Сколько полных месяцев статистики берём для подбора. */
 const USAGE_MONTHS = 6;
@@ -487,9 +491,9 @@ export const ANOMALY = {
     /** Дорогой запуск: транзакций на запуск больше действий в EXPENSIVE_RATIO раз, при расходе от EXPENSIVE_MIN. */
     EXPENSIVE_RATIO: 1.5,
     EXPENSIVE_MIN: 100,
-    /** Холостые: от IDLE_RUNS запусков, а транзакций на запуск меньше IDLE_RATIO. */
-    IDLE_RUNS: 100,
-    IDLE_RATIO: 0.1,
+    /** Много ошибок: от ERRORS_MIN ошибок шагов и не меньше ERRORS_RATIO от успешных действий. */
+    ERRORS_MIN: 20,
+    ERRORS_RATIO: 0.3,
 };
 const LIST_MAX = 10;
 
@@ -529,7 +533,10 @@ export const byBundle = (rows, { offset = 0, groupBy = 'day' } = {}) => {
         const label = periodLabel(r.timestamp, offset, groupBy) ?? '?';
         b.series.set(label, (b.series.get(label) ?? 0) + trx);
     }
-    for (const b of out.values()) b.runs = Math.max(0, b.operations - b.transactions);
+    // Срабатывания триггера = операции − транзакции: все выполнения триггера, включая пустые опросы.
+    // Настоящих запусков с данными столько же или меньше — в статистике их нет, а журнал по связке
+    // трогать нельзя: запрос с filter[bundleId] перезаписывает фильтр журнала связки в интерфейсе.
+    for (const b of out.values()) b.triggerExecutions = Math.max(0, b.operations - b.transactions);
     return out;
 };
 
@@ -543,7 +550,7 @@ export const usageReport = ({ cur, prev = new Map(), actions = new Map(), top = 
     const total = {
         transactions: sum(list, (b) => b.transactions),
         operations: sum(list, (b) => b.operations),
-        runs: sum(list, (b) => b.runs),
+        triggerExecutions: sum(list, (b) => b.triggerExecutions),
         errors: sum(list, (b) => b.errors),
         historicTransactions: sum(list, (b) => b.historicTransactions),
         bundles: list.filter((b) => b.transactions || b.operations || b.historicTransactions).length,
@@ -558,8 +565,7 @@ export const usageReport = ({ cur, prev = new Map(), actions = new Map(), top = 
         transactions: b.transactions,
         share: pct(b.transactions, total.transactions),
         operations: b.operations,
-        runs: b.runs,
-        ...(b.runs ? { transactionsPerRun: Math.round((b.transactions / b.runs) * 100) / 100 } : {}),
+        triggerExecutions: b.triggerExecutions,
         ...(b.errors ? { errors: b.errors } : {}),
         ...(b.historicTransactions ? { historicTransactions: b.historicTransactions } : {}),
         previous: prevOf(b),
@@ -587,27 +593,25 @@ export const usageReport = ({ cur, prev = new Map(), actions = new Map(), top = 
             .map(([date, v]) => ({ bundleId: b.bundleId, title: b.title, [groupBy === 'day' ? 'date' : 'period']: date, transactions: v, typical: Math.round(typical), times: Math.round((v / Math.max(1, typical)) * 10) / 10 }));
     }).sort((a, b) => (b.transactions - b.typical) - (a.transactions - a.typical)).slice(0, LIST_MAX);
 
-    // Дорогие запуски: транзакций на запуск больше, чем действий в связке, — обычно массивы (1 транзакция на 1000 элементов).
+    // Дорогие запуски: транзакций на срабатывание триггера больше, чем действий на пути запуска, — массивы
+    // (1 транзакция на 1000 элементов). Срабатываний не меньше настоящих запусков, поэтому это нижняя
+    // граница цены запуска: попала сюда связка — она точно тратит больше своих действий.
     const expensive = list.flatMap((b) => {
         const a = actions.get(String(b.bundleId));
-        if (!a || !b.runs || b.transactions < ANOMALY.EXPENSIVE_MIN) return [];
-        const perRun = b.transactions / b.runs;
+        if (!a || !b.triggerExecutions || b.transactions < ANOMALY.EXPENSIVE_MIN) return [];
+        const perRun = b.transactions / b.triggerExecutions;
         return perRun > a * ANOMALY.EXPENSIVE_RATIO
-            ? [{ bundleId: b.bundleId, title: b.title, transactionsPerRun: Math.round(perRun * 100) / 100, actionsInBundle: a, transactions: b.transactions, why: 'на запуск уходит больше транзакций, чем действий: в шаги приходят массивы (строки, товары) — 1 транзакция на каждые 1000 элементов' }]
+            ? [{ bundleId: b.bundleId, title: b.title, transactionsPerRunAtLeast: Math.round(perRun * 100) / 100, actionsPerRun: a, transactions: b.transactions, why: 'на запуск уходит больше транзакций, чем действий: в шаги приходят массивы (строки, товары) — 1 транзакция на каждые 1000 элементов' }]
             : [];
     }).sort((a, b) => b.transactions - a.transactions).slice(0, LIST_MAX);
 
-    // Холостые: запусков много, а действия почти не выполняются.
-    const idle = list.filter((b) => b.runs >= ANOMALY.IDLE_RUNS && b.transactions / b.runs < ANOMALY.IDLE_RATIO)
+    // Много ошибок: шаги падают часто относительно успешных действий — транзакции на них не тратятся, но данные теряются.
+    const errorsHeavy = list.filter((b) => b.errors >= ANOMALY.ERRORS_MIN && b.errors >= b.transactions * ANOMALY.ERRORS_RATIO)
         .map((b) => ({
-            bundleId: b.bundleId, title: b.title, runs: b.runs, transactions: b.transactions, errors: b.errors,
-            why: b.errors >= b.runs * 0.3
-                ? 'действия падают с ошибками — logs_report {kind: "errors", bundleId}'
-                : b.errors
-                    ? `часть запусков падает (ошибок ${b.errors} — logs_report {kind: "errors", bundleId}), остальные отсекает фильтр или нет данных`
-                    : 'триггер срабатывает, но действия не выполняются: фильтр отсекает или нет данных — тратит операции, не транзакции',
+            bundleId: b.bundleId, title: b.title, errors: b.errors, transactions: b.transactions,
+            why: 'шаги часто падают — logs_report {kind: "errors", bundleId}',
         }))
-        .sort((a, b) => b.runs - a.runs).slice(0, LIST_MAX);
+        .sort((a, b) => b.errors - a.errors).slice(0, LIST_MAX);
 
     const historic = list.filter((b) => b.historicTransactions > 0)
         .map((b) => ({ bundleId: b.bundleId, title: b.title, transactions: b.historicTransactions }))
@@ -630,7 +634,7 @@ export const usageReport = ({ cur, prev = new Map(), actions = new Map(), top = 
         anomalies: {
             spikes,
             expensiveRuns: expensive,
-            idleRuns: idle,
+            manyErrors: errorsHeavy,
             historicExports: historic,
         },
     };
@@ -638,34 +642,75 @@ export const usageReport = ({ cur, prev = new Map(), actions = new Map(), top = 
 
 /* ───────────────────────── прогноз по структуре ───────────────────────── */
 
-/** Шаг тратит транзакцию при успехе: чётный triggerActionId (экшен или инструмент); триггер и ветвление — нет. */
+/** Шаг тратит транзакцию при успехе: чётный triggerActionId (экшен или инструмент, ветвление тоже); триггер — нет. */
 export const isBilledStep = (st) => {
     const id = n(st?.triggerActionId);
-    if (id !== null && NOT_BILLED.has(id)) return false;
     return id !== null ? id % 2 === 0 : n(st?.type) === 2;
 };
 
-/** Цена одного успешного запуска связки: действий (транзакции) и шагов (операции, с триггером). */
+export const hasBranching = (steps) => (steps ?? []).some((st) => n(st?.triggerActionId) === BRANCHING);
+
+/**
+ * Цена одного успешного запуска связки: действий (транзакции) и шагов (операции, с триггером).
+ * Без веток — все активные шаги. С ветками (у шагов есть branchId, из /bundle/data) — по пути запуска:
+ * шаги ветки + самая дорогая из её дочерних веток (выполняется одна), рекурсивно. Это верхняя оценка.
+ */
 export const runCost = (steps) => {
-    const list = (steps ?? []).filter((st) => st?.isActive !== false && st?.isActive !== 0);
-    return { actions: list.filter(isBilledStep).length, steps: list.length };
+    const list = (steps ?? []).filter((st) => st?.isActive !== false && st?.isActive !== 0 && n(st?.isActive) !== 0);
+    const flat = { actions: list.filter(isBilledStep).length, steps: list.length };
+    if (!list.some((st) => st?.branchId !== undefined && st?.branchId !== null)) return flat;
+
+    const byBranch = new Map();
+    const branchOfStep = new Map();
+    for (const st of list)
+    {
+        const b = String(st.branchId);
+        if (!byBranch.has(b)) byBranch.set(b, []);
+        byBranch.get(b).push(st);
+        branchOfStep.set(String(st.id), b);
+    }
+    // Ветка — дочерняя у ветки шага, от которого начинается (parentDataId — шаг ветвления).
+    const parentOf = new Map();
+    for (const [b, xs] of byBranch)
+    {
+        const from = xs.find((st) => st.parentDataId)?.parentDataId;
+        const parent = from !== undefined ? branchOfStep.get(String(from)) : undefined;
+        if (parent !== undefined && parent !== b) parentOf.set(b, parent);
+    }
+    const main = [...byBranch.entries()].find(([, xs]) => xs.some((st) => !isBilledStep(st)))?.[0]
+        ?? [...byBranch.keys()].find((b) => !parentOf.has(b));
+    if (main === undefined) return flat;
+    // Ветки без найденного родителя — от главной: так оценка не занизится.
+    for (const b of byBranch.keys()) if (b !== main && !parentOf.has(b)) parentOf.set(b, main);
+
+    const cost = (b, seen = new Set()) => {
+        if (seen.has(b)) return { actions: 0, steps: 0 };
+        seen.add(b);
+        const xs = byBranch.get(b) ?? [];
+        const kids = [...parentOf.entries()].filter(([, p]) => p === b).map(([k]) => cost(k, seen));
+        return {
+            actions: xs.filter(isBilledStep).length + Math.max(0, ...kids.map((k) => k.actions)),
+            steps: xs.length + Math.max(0, ...kids.map((k) => k.steps)),
+        };
+    };
+    return { ...cost(main), branched: true };
 };
 
 /**
- * Профили связок: цена запуска по структуре и наблюдаемый объём — за прошлый месяц или текущий,
- * пересчитанный на полный (что больше). Запуски = операции − транзакции (срабатывания триггера).
+ * Профили связок: цена запуска по структуре и наблюдаемый расход — за прошлый месяц или текущий,
+ * пересчитанный на полный (что больше; у созданной в этом месяце — по дням с её создания).
  * Исторические выгрузки — разовые, в рабочий объём не идут.
  *
- * Приоритет — реальные данные. Связка «с историей» (берём её фактический объём, без угадывания), если
- * она запущена и: работает хотя бы THIN_RUNS раз в месяц, либо старше NEW_DAYS дней и запускалась в прошлом
- * месяце (редкая, но настоящая). «Без истории» — новая (моложе NEW_DAYS и пара запусков), запущенная
- * недавно после простоя или ещё не запущенная (planned): только их считаем по структуре.
+ * Приоритет — реальные данные, и судим по транзакциям, а не по срабатываниям триггера (в них пустые
+ * опросы). Связка «с историей» (берём её фактический расход, без угадывания), если она запущена и:
+ * старше NEW_DAYS дней и тратила транзакции в прошлом месяце (редкая, но настоящая), либо уже потратила
+ * от NEW_ENOUGH_TRX. «Без истории» — новая с парой запусков, старая без расхода в прошлом месяце (запущена
+ * недавно) или ещё не запущенная (planned): только их считаем по структуре.
  */
 export const bundleProfiles = ({ bundles, statRows, offset = 0, today, planned = new Set() }) => {
     const thisMonth = day(today).slice(0, 7);
     const lastMonth = day(new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() - 1, 1))).slice(0, 7);
     const daysInMonth = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() + 1, 0)).getUTCDate();
-    const scale = daysInMonth / Math.max(1, today.getUTCDate());
 
     const by = new Map();
     for (const r of statRows)
@@ -683,20 +728,22 @@ export const bundleProfiles = ({ bundles, statRows, offset = 0, today, planned =
     return bundles.map((b) => {
         const cost = runCost(b.steps);
         const s = by.get(String(b.id));
-        const pick = (f) => (s ? Math.max(f(s[lastMonth]), Math.round(f(s[thisMonth]) * scale)) : 0);
-        const runsPerMonth = pick((m) => Math.max(0, m.ops - m.trx));
         const created = b.dateCreated ? new Date(`${String(b.dateCreated).slice(0, 10)}T00:00:00Z`) : null;
-        const old = created ? (today - created) / 86_400_000 >= NEW_DAYS : true;
-        const ranLastMonth = s ? s[lastMonth].ops - s[lastMonth].trx > 0 : false;
+        const ageDays = created ? Math.floor((today - created) / 86_400_000) + 1 : Infinity;
+        // Текущий месяц — на полный: по дням, что связка в нём жила.
+        const monthScale = daysInMonth / Math.max(1, Math.min(today.getUTCDate(), ageDays));
+        const pick = (f) => (s ? Math.max(f(s[lastMonth]), Math.round(f(s[thisMonth]) * monthScale)) : 0);
+        const seen = s ? s[lastMonth].trx + s[thisMonth].trx : 0;
+        const spentLastMonth = s ? s[lastMonth].trx > 0 : false;
         const isPlanned = planned.has(String(b.id));
         return {
             bundleId: b.id,
             title: b.title ?? null,
             ...cost,
-            runsPerMonth,
+            transactionsSeen: seen,
             trxPerMonth: pick((m) => m.trx),
             opsPerMonth: pick((m) => m.ops),
-            thin: isPlanned || !(runsPerMonth >= THIN_RUNS || (old && ranLastMonth)),
+            thin: isPlanned || !((ageDays >= NEW_DAYS && spentLastMonth) || seen >= NEW_ENOUGH_TRX),
             ...(isPlanned ? { planned: true } : {}),
         };
     });
@@ -817,6 +864,16 @@ export const createBillingTools = ({ client, explain, appTitle = () => null, war
         {
             for (const b of res.ok ? res.data ?? [] : []) out.set(String(b.id), b.steps ?? []);
         }
+
+        // С ветвлением — шаги с ветками из /bundle/data (branchId, parentDataId): цена запуска по одной ветке.
+        const spaceOf = new Map(rows.map((b) => [String(b.id), b.space]));
+        const branched = [...out.entries()].filter(([, st]) => hasBranching(st)).slice(0, MAX_BRANCHED);
+        await Promise.all(branched.map(async ([id]) => {
+            const res = await client.callAll({
+                verb: 'GET', path: '/bundle/data', query: { filter: { bundleId: Number(id) } }, scope: spaceOf.get(id), perPage: 50, maxPages: 4,
+            });
+            if (res.ok && Array.isArray(res.data) && res.data.length) out.set(id, res.data);
+        }));
         return out;
     };
 
@@ -1046,7 +1103,8 @@ export const createBillingTools = ({ client, explain, appTitle = () => null, war
                 },
                 basis,
                 forecast: {
-                    rule: 'транзакция — успешный шаг-действие (экшен или инструмент), триггер и ветвление не в счёт; массив — 1 на каждые 1000 элементов',
+                    rule: 'транзакция — успешный шаг-действие (экшен или инструмент, ветвление тоже — 1 за запуск), триггер не в счёт; ' +
+                        'из веток выполняется одна — в цену запуска берётся самая дорогая; массив — 1 на каждые 1000 элементов',
                     priority: 'рекомендация — по фактическому расходу; связки с рабочей историей берутся как есть; по структуре ' +
                         'считаются только новые и ещё не запущенные, и в рекомендацию они входят, только когда человек назвал объём (expectedRuns); ' +
                         'scenarios — «что если», рекомендацию не меняют',
@@ -1056,7 +1114,7 @@ export const createBillingTools = ({ client, explain, appTitle = () => null, war
                             withoutHistory: forecast.unknown.slice(0, MAX_PROFILES).map((p) => ({
                                 bundleId: p.bundleId, title: p.title, transactionsPerRun: p.actions, operationsPerRun: p.steps,
                                 ...(p.planned ? { notRunningYet: true } : {}),
-                                ...(p.runsPerMonth ? { runsSeen: p.runsPerMonth } : {}),
+                                ...(p.transactionsSeen ? { transactionsSeen: p.transactionsSeen } : {}),
                             })),
                             ...(forecast.unknown.length > MAX_PROFILES ? { withoutHistoryMore: forecast.unknown.length - MAX_PROFILES } : {}),
                             perRunAll: { transactions: forecast.perRun.trx, operations: forecast.perRun.ops },
@@ -1091,7 +1149,7 @@ export const createBillingTools = ({ client, explain, appTitle = () => null, war
                 currency: o.workspace.currency,
                 ...link,
                 caveats: [
-                    'Прогноз по структуре — верхняя оценка: все действия успешны, без учёта фильтров и веток (они снижают расход); массивы (строки, товары) — 1 транзакция на 1000 элементов.',
+                    'Прогноз по структуре — верхняя оценка: все действия успешны, у ветвления — самая дорогая ветка, фильтры не учтены (они снижают расход); массивы (строки, товары) — 1 транзакция на 1000 элементов.',
                     'loses — что есть на текущем тарифе и пропадёт; спроси, пользуется ли человек этим, прежде чем советовать переход.',
                     ...(services_.some((s) => String(s.id) === String(o.plan.id)) ? [] : [
                         `Текущего тарифа «${o.plan.name}» нет в публичном каталоге (индивидуальный, тестовый или архивный) — сравнение цены с ним условное.`,
@@ -1139,7 +1197,7 @@ export const createBillingTools = ({ client, explain, appTitle = () => null, war
             const prevMap = byBundle(rowsOf(prev), { offset, groupBy: 'month' });
 
             // Действия на запуск — для «дорогих запусков»: шаги только у заметных по расходу связок.
-            const candidates = [...curMap.values()].filter((b) => b.transactions >= ANOMALY.EXPENSIVE_MIN && b.runs)
+            const candidates = [...curMap.values()].filter((b) => b.transactions >= ANOMALY.EXPENSIVE_MIN && b.triggerExecutions)
                 .sort((a, b) => b.transactions - a.transactions).slice(0, 100)
                 .map((b) => ({ id: b.bundleId, space: spaces.find((x) => x.spaceId === b.spaceId) ?? spaces[0] }));
             const steps = await stepsOf(candidates);
@@ -1153,7 +1211,8 @@ export const createBillingTools = ({ client, explain, appTitle = () => null, war
                 ...(o ? { plan: { name: o.plan.name, counts: o.usage.metric, limit: o.usage.limit, limitsResetOn: o.plan.limitsResetOn } } : {}),
                 ...usageReport({ cur: curMap, prev: prevMap, actions, top: n_, limit: o?.usage.limit ?? null, groupBy }),
                 notes: [
-                    'transactions — успешные действия (триггер и ветвление не в счёт); operations — все шаги; runs — срабатывания триггера.',
+                    'transactions — успешные действия (ветвление — 1 за запуск, триггер не в счёт); operations — все шаги; ' +
+                        'triggerExecutions — выполнения триггера, включая пустые опросы (запусков с данными столько же или меньше).',
                     'Исторические выгрузки (historicTransactions) — разовые, в топ и сравнение не входят, но лимит тратят.',
                     ...(o && o.usage.metric !== 'транзакции' ? [`Тариф считает ${o.usage.metric}: для лимита важнее operations.`] : []),
                     ...(failed.length ? [`Статистика не прочиталась в спейсах: ${[...new Set(failed.map(({ sp }) => sp.spaceId))].join(', ')} — расход занижен.`] : []),
@@ -1176,7 +1235,7 @@ export const createBillingTools = ({ client, explain, appTitle = () => null, war
                 'months месяцев, прогнозу периода, активным связкам и приложениям; у связок без истории (новые, только тесты) — по ' +
                 'структуре: действий на запуск × expectedRuns; "usage" — отчёт о расходе за период (по умолчанию 30 дней, все спейсы): ' +
                 'сколько потратила каждая связка, доля, топ, рост и падение к прошлому периоду, аномалии (всплески по дням, дорогие ' +
-                'запуски с массивами, холостые запуски, исторические выгрузки). Покупки и оплату не делает — даёт ссылку на тарифы в кабинете (tariffsUrl).',
+                'запуски с массивами, много ошибок, исторические выгрузки). Покупки и оплату не делает — даёт ссылку на тарифы в кабинете (tariffsUrl).',
             inputSchema: {
                 type: 'object',
                 properties: {

@@ -220,10 +220,29 @@ test('ссылка на тарифы: ru и песочница — new.albato.ru
     assert.equal(tariffsUrl('https://api.albato.com'), 'https://albato.com/app/balance/tariffs');
 });
 
-test('приоритет: старая редкая связка — по факту, новая и незапущенная — по структуре; ветвление не тратит', async () => {
-    const { bundleProfiles, runCost } = await import('../src/billing.mjs');
-    // триггер + Branching (1068) + 2 действия + форматтер = 3 транзакции на запуск, 5 операций
-    assert.deepEqual(runCost([{ triggerActionId: 1 }, { triggerActionId: 1068 }, { triggerActionId: 2 }, { triggerActionId: 4 }, { triggerActionId: 1012 }]), { actions: 3, steps: 5 });
+test('цена запуска: ветвление тратит 1, выполняется одна ветка — самая дорогая', async () => {
+    const { runCost } = await import('../src/billing.mjs');
+    // Без веток: триггер + 2 действия + форматтер = 3 транзакции, 4 операции.
+    assert.deepEqual(runCost([{ triggerActionId: 1 }, { triggerActionId: 2 }, { triggerActionId: 4 }, { triggerActionId: 1012 }]), { actions: 3, steps: 4 });
+
+    // Как связка 388954 на mcptest: триггер → Branching → 9 веток по одному Sheets. Запуск = 2 транзакции.
+    const branches = Array.from({ length: 9 }, (_, i) => ({ id: 10 + i, branchId: 200 + i, parentDataId: 2, triggerActionId: 21002 }));
+    assert.deepEqual(runCost([{ id: 1, branchId: 100, triggerActionId: 10025623 }, { id: 2, branchId: 100, triggerActionId: 1068 }, ...branches]),
+        { actions: 2, steps: 3, branched: true });
+
+    // Ветки разной цены и вложенное ветвление: главная (триггер, действие, Branching) + самая дорогая ветка.
+    const nested = [
+        { id: 1, branchId: 1, triggerActionId: 1 }, { id: 2, branchId: 1, triggerActionId: 2 }, { id: 3, branchId: 1, triggerActionId: 1068 },
+        { id: 4, branchId: 2, parentDataId: 3, triggerActionId: 4 },                                         // ветка A: 1
+        { id: 5, branchId: 3, parentDataId: 3, triggerActionId: 6 }, { id: 6, branchId: 3, parentDataId: 3, triggerActionId: 1068 }, // ветка B: 2 + вложенные
+        { id: 7, branchId: 4, parentDataId: 6, triggerActionId: 8 }, { id: 8, branchId: 4, parentDataId: 6, triggerActionId: 10 },  // B1: 2
+        { id: 9, branchId: 5, parentDataId: 6, triggerActionId: 12 },                                        // B2: 1
+    ];
+    assert.deepEqual(runCost(nested), { actions: 6, steps: 7, branched: true });                           // 2 + (2 + 2)
+});
+
+test('приоритет: старая редкая связка — по факту, новая и незапущенная — по структуре', async () => {
+    const { bundleProfiles } = await import('../src/billing.mjs');
 
     const today = new Date(Date.UTC(2026, 11, 15));
     const lastMonth = Date.UTC(2026, 10, 1) / 1000;
@@ -254,8 +273,8 @@ test('usage: топ и доли, сравнение с прошлым перио
         row(1, 15, 400, 800),
         // 2: массивы — 50 запусков, 500 транзакций при 1 действии
         row(2, 3, 500, 550),
-        // 3: холостая — 300 запусков, 5 транзакций, без ошибок
-        row(3, 4, 5, 305),
+        // 3: много ошибок — 5 успешных действий, 40 ошибок
+        row(3, 4, 5, 305, { errorsCount: 40 }),
         // 4: историческая выгрузка
         row(4, 5, 900, 1000, { isHistoric: 1 }),
     ];
@@ -285,9 +304,11 @@ test('usage: топ и доли, сравнение с прошлым перио
     assert.equal(d.movers.dropped[0].bundleId, 3);
 
     assert.deepEqual(d.anomalies.spikes.map((x) => [x.bundleId, x.date, x.transactions, x.typical]), [[1, '2026-11-15', 400, 20]]);
-    assert.deepEqual(d.anomalies.expensiveRuns.map((x) => [x.bundleId, x.transactionsPerRun, x.actionsInBundle]), [[2, 10, 1]]);
-    assert.equal(d.anomalies.idleRuns[0].bundleId, 3);
-    assert.match(d.anomalies.idleRuns[0].why, /фильтр/);
+    assert.deepEqual(d.anomalies.expensiveRuns.map((x) => [x.bundleId, x.transactionsPerRunAtLeast, x.actionsPerRun]), [[2, 10, 1]]);
+    assert.equal(d.anomalies.manyErrors[0].bundleId, 3);
+    assert.equal(d.anomalies.manyErrors.length, 1);
+    // Опросы без данных — не аномалия: у 3 срабатываний 300, но в отчёте это просто triggerExecutions.
+    assert.equal(d.top[0].triggerExecutions, 600);
     assert.deepEqual(d.anomalies.historicExports, [{ bundleId: 4, title: 'Связка 4', transactions: 900, url: 'https://new.albato.ru/bundle/edit/4' }]);
     assert.equal(d.top[0].url, 'https://new.albato.ru/bundle/edit/1');
 });
