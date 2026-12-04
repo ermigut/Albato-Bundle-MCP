@@ -130,7 +130,7 @@ test('remote: свой токен — тулы связок без параме�
     assert.equal(res.data.bundles[0].title, 'Лиды');
 
     const { prompts } = await client.listPrompts();
-    assert.equal(prompts.length, 3);
+    assert.equal(prompts.length, 4);
 
     assert.equal(sessions.size, 1);
     assert.equal(sessions.get(transport.sessionId).userId, '1');

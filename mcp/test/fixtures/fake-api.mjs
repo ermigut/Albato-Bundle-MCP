@@ -28,7 +28,8 @@ export const fakeApi = ({ workspaces, userId = 1, partners = {}, triggerActions 
         seen.push({ path, method: init.method, ws, sp, query: Object.fromEntries(u.searchParams), body: init.body ? JSON.parse(init.body) : null });
 
         if (path === '/workspaces') return json(workspaces.map(({ spaces, ...w }) => w));
-        if (path === '/user/profile') return json({ userId });
+        // Профиль с expand — данные воркспейса (биллинг): дальше, через extra.
+        if (path === '/user/profile' && !u.searchParams.get('expand')) return json({ userId });
 
         const spacesOwn = /^\/workspaces\/(\d+)\/spaces\/own$/.exec(path);
         if (spacesOwn)

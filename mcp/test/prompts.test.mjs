@@ -28,10 +28,10 @@ const connect = async () => {
     return client;
 };
 
-test('prompts: три сценария с аргументами', async () => {
+test('prompts: четыре сценария с аргументами', async () => {
     const client = await connect();
     const { prompts } = await client.listPrompts();
-    assert.deepEqual(prompts.map((p) => p.name), ['build-bundle', 'debug-bundle', 'bundle-health-report']);
+    assert.deepEqual(prompts.map((p) => p.name), ['build-bundle', 'debug-bundle', 'bundle-health-report', 'billing-advice']);
     assert.deepEqual(prompts[0].arguments.filter((a) => a.required).map((a) => a.name), ['task']);
     await client.close();
 });
