@@ -115,7 +115,7 @@ test('сервер: имя albato-bundles, тулы и ресурс статус
     assert.equal(client.getServerVersion().name, 'albato-bundles');
     const { tools } = await client.listTools();
     assert.deepEqual(tools.map((t) => t.name).sort(), [
-        'bundles_action', 'create_bundle', 'create_steps', 'credentials', 'delete_steps', 'describe',
+        'billing', 'bundles_action', 'create_bundle', 'create_steps', 'credentials', 'delete_steps', 'describe',
         'get_bundle_tree', 'get_bundles', 'get_logs', 'get_steps', 'list_workspaces', 'logs_report',
         'manage_branches', 'rerun', 'search_catalog', 'step_options', 'test', 'update_bundle', 'update_steps',
     ]);

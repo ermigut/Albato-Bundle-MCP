@@ -30,6 +30,8 @@ import { CONNECTION_ACTIONS, createConnectionHandlers } from './connections.mjs'
 import { createTestingTools } from './testing.mjs';
 import { EXPORT_COLUMNS, createHistoryTools } from './history.mjs';
 import { createOptionTools } from './options.mjs';
+import { createBillingTools } from './billing.mjs';
+import { LINKED_TOOLS, withBundleLinks } from './links.mjs';
 
 const num = (description) => ({ type: 'number', description });
 const str = (description) => ({ type: 'string', description });
@@ -101,6 +103,9 @@ export const createTools = ({ client, state = null, tokenName = 'default', elici
 
     // Перезапуск упавших запусков и экспорт журнала.
     const history = createHistoryTools({ client, state, tokenName, elicit, scopeOr, explain, exportDir });
+
+    // Раздел «Финансы»: тариф, тарифы, счета, оплаты, подбор тарифа — только чтение.
+    const billing = createBillingTools({ client, explain, appTitle, baseUrl, warm: (partnerIds) => catalog.warm({ partnerIds }) });
 
     // Ссылки на подключение и визард на запись — внутри credentials.
     const connections = createConnectionHandlers({
@@ -961,9 +966,19 @@ export const createTools = ({ client, state = null, tokenName = 'default', elici
     // Тесты: пошагово в приоритете, прогон связки — отдельно.
     const testing = createTestingTools({ client, state, tokenName, elicit, scopeOr, explain, catalog, ...(sleep ? { sleep } : {}) });
 
+    const all = { ...handlers, ...actions.handlers, ...build.handlers, ...mapping.handlers, ...testing.handlers, ...history.handlers, ...options.handlers, ...billing.handlers };
+
+    // Ссылки на связки в кабинет — одним проходом по ответу, а не в каждом туле (links.mjs).
+    const linked = Object.fromEntries(Object.entries(all).map(([name, fn]) => [name, LINKED_TOOLS.has(name)
+        ? async (args) => {
+            const res = await fn(args);
+            return res?.ok ? { ...res, data: withBundleLinks(res.data, baseUrl, { rootIsBundle: name === 'get_bundle_tree' }) } : res;
+        }
+        : fn]));
+
     return {
-        definitions: [...definitions, ...actions.definitions, ...build.definitions, ...mapping.definitions, ...testing.definitions, ...history.definitions, ...options.definitions],
-        handlers: { ...handlers, ...actions.handlers, ...build.handlers, ...mapping.handlers, ...testing.handlers, ...history.handlers, ...options.handlers },
+        definitions: [...definitions, ...actions.definitions, ...build.definitions, ...mapping.definitions, ...testing.definitions, ...history.definitions, ...options.definitions, ...billing.definitions],
+        handlers: linked,
         catalog, tokenName, state,
     };
 };
