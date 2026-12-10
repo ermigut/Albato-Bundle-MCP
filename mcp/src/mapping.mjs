@@ -19,6 +19,9 @@ import { createShelf } from '@albato/mcp-core/state';
 
 import { BUNDLE_STATUS, label } from './statuses.mjs';
 import { buildCondition, credentialIndex } from './build.mjs';
+import { CUSTOM_EDIT_KEYS, planCustomEdit, planRewires, referencesTo, refPattern, rewriteDeep } from './customFields.mjs';
+
+const isCustomEdit = (edit) => CUSTOM_EDIT_KEYS.some((k) => edit[k] !== undefined);
 
 export const MAX_STEP_EDITS = 100;
 
@@ -201,7 +204,10 @@ export const createMappingTools = ({ client, state, tokenName, elicit, scopeOr, 
                 'onError, filter (условия триггера), onDuplicate + duplicateSearch + duplicateUpdate (дубли у экшена). Значение поля — константа или ссылки на поля предыдущих шагов: ' +
                 '"{123.email}", "{trigger.email}", "Имя: {123.first} {123.last}"; null — очистить; список — ключом или ' +
                 'подписью. Вся пачка проверяется до записи, ответ — поля после записи и ошибки валидации бэка. ' +
-                'Связка должна быть остановлена. revert: applyId — откатить пачку. Подробно — describe {topic: "mapping"}.',
+                'Шаги JavaScript и Python: code — текст кода, inputs и outputs — полный список входов и выходов ' +
+                '[{name, type, from?, value?}] (value входа — как значение поля). Статические кастом-поля любого шага (заведённые человеком: ' +
+                'параметры, заголовки, поля ответа, колонки строковых секций) — staticCustomFields и staticCustomFieldsInSections. ' +
+                'Связка должна быть остановлена. revert: applyId — откатить пачку. Подробно — describe {topic: "mapping"}, код — describe {topic: "code"}.',
             inputSchema: {
                 type: 'object',
                 properties: {
@@ -223,6 +229,33 @@ export const createMappingTools = ({ client, state, tokenName, elicit, scopeOr, 
                                 onDuplicate: { type: 'string', enum: ['none', 'skip', 'update_or_create', 'update_only'], description: 'Экшен: что делать, если запись уже есть' },
                                 duplicateSearch: { type: 'array', items: { type: 'string' }, description: 'Поля, по которым искать дубль' },
                                 duplicateUpdate: { type: 'object', description: 'Что записать в найденный дубль: {поле: значение}' },
+                                code: str('Шаг JavaScript/Python: код целиком (заменяет прежний)'),
+                                inputs: {
+                                    type: 'array',
+                                    items: { type: 'object' },
+                                    description: 'Шаг JavaScript/Python: ВСЕ входы — [{name, type?, from?, value?}]; name — переменная в коде, ' +
+                                        'type — string, int, decimal, boolean, date, datetime, stringArray…; from — прежнее имя при переименовании (ключ новый, ссылки других шагов переписываются); ' +
+                                        'value — что подать: "{123.email}" или константа. Не названный в списке вход удаляется',
+                                },
+                                staticCustomFields: {
+                                    type: 'object',
+                                    description: 'Статические кастом-поля шага — те, что человек заводит сам (параметры и заголовки кастомного запроса, поля ответа…), ' +
+                                        'не динамические из API приложения: {группа: ВСЕ поля группы [{name, type?, from?, value?, children?}]}. ' +
+                                        'Группы и поля — get_steps (staticCustomFields). value — только у групп с mappable: true. ' +
+                                        'Массив объектов — type "arrayOfObjects" + children [{name, type?, value?}]. Не названное в списке поле удаляется. ' +
+                                        'Переименование — {name, from}: ключ пересчитывается, ссылки других шагов и веток переписываются той же пачкой',
+                                },
+                                staticCustomFieldsInSections: {
+                                    type: 'object',
+                                    description: 'Статические кастом-поля строковых секций: {секция: {группа: ВСЕ поля [{name, type?, from?, value?}]}}. ' +
+                                        'Секции и группы — get_steps (staticCustomFieldsInSections)',
+                                },
+                                outputs: {
+                                    type: 'array',
+                                    items: { type: 'object' },
+                                    description: 'Шаг JavaScript/Python: ВСЕ выходы — [{name, type?, from?}]; код присваивает переменную с этим именем. ' +
+                                        'Переименование — через from (ключ новый, ссылки следующих шагов и веток сервер переписывает); удалить выход, на который ссылаются, нельзя',
+                                },
                             },
                             required: ['id'],
                         },
@@ -286,10 +319,13 @@ export const createMappingTools = ({ client, state, tokenName, elicit, scopeOr, 
         return ok({ reverted: applyId, results });
     };
 
-    /** Вернуть шаги к записанному «до». */
+    /** Вернуть шаги (и условия веток) к записанному «до». */
     const restore = async (before, scope) => Promise.all(before.map(async (b) => {
-        const res = await client.call({ verb: 'PUT', path: '/bundle/data/:id', params: { id: b.id }, body: b.body, scope });
-        return { id: b.id, ...(res.ok ? { restored: true } : { error: explain(res).errors[0] }) };
+        const res = b.branchId
+            ? await client.call({ verb: 'PUT', path: '/bundle/:bundleId/branches/:id', params: { bundleId: b.bundleId, id: b.branchId }, body: b.body, scope })
+            : await client.call({ verb: 'PUT', path: '/bundle/data/:id', params: { id: b.id }, body: b.body, scope });
+        const id = b.branchId ? `ветка ${b.branchId}` : b.id;
+        return { id, ...(res.ok ? { restored: true } : { error: explain(res).errors[0] }) };
     }));
 
     const handlers = {
@@ -314,9 +350,40 @@ export const createMappingTools = ({ client, state, tokenName, elicit, scopeOr, 
             const creds = needsCreds ? await client.callAll({ verb: 'GET', path: '/credentials/list', scope }) : null;
             const credApp = credentialIndex(creds?.ok ? creds.data : []);
 
+            // Правка кода и статических кастом-полей: все шаги связки — с группами и строковыми секциями.
+            // Без секций можно стереть поле-массив или поля секций; ссылки на удаляемое ищутся и в секциях других шагов.
+            // Ветки — для ссылок в условиях: переименованный ключ переписывается и там.
+            const full = new Map();
+            const branches = [];
+            if (steps.some(isCustomEdit))
+            {
+                const [res, tree] = await Promise.all([
+                    client.callAll({
+                        verb: 'GET', path: '/bundle/data',
+                        query: { filter: { bundleId: bundle.id }, expand: 'triggerAction.customFieldGroups,triggerAction.rowSections' },
+                        scope,
+                    }),
+                    client.call({ verb: 'GET', path: '/bundle', query: { filter: { id: bundle.id }, expand: 'mainBranch.childBranches' }, scope }),
+                ]);
+                if (!res.ok) return explain(res, { what: 'чтение кастом-полей шагов', scope });
+                for (const s of res.data ?? []) full.set(Number(s.id), s);
+                const walk = (b) => {
+                    if (!b) return;
+                    branches.push({ id: Number(b.id), title: b.title, condition: b.condition });
+                    (b.childBranches ?? []).forEach(walk);
+                };
+                if (tree.ok) walk((tree.data ?? []).find((b) => String(b.id) === String(bundle.id))?.mainBranch);
+            }
+            const branchUses = (stepId, key) => {
+                const tag = refPattern(stepId, key);
+                return branches.filter((b) => tag.test(JSON.stringify(b.condition ?? []))).map((b) => `ветка «${b.title ?? b.id}»`);
+            };
+
             const errors = [];
             const warnings = [];
             const plan = [];
+            /** Переименованные статические кастом-поля: stepId → Map(прежний ключ → новый). */
+            const renames = new Map();
 
             for (const [i, edit] of steps.entries())
             {
@@ -459,6 +526,26 @@ export const createMappingTools = ({ client, state, tokenName, elicit, scopeOr, 
                     }
                 }
 
+                // Код (JavaScript/Python) и статические кастом-поля шага.
+                // Одна запись, как у фронта: бэк разбирает customFields раньше data (ksort), так что значения
+                // новых полей принимаются тем же запросом.
+                if (isCustomEdit(edit))
+                {
+                    const planned = await planCustomEdit(full.get(Number(edit.id)) ?? step, edit, {
+                        where, errors, warnings,
+                        resolve: (raw, variable, what) => resolveField(variable, raw, what),
+                        usage: (key) => [...referencesTo([...(full.size ? full : byId).values()], step.id, key), ...branchUses(step.id, key)],
+                    });
+                    if (planned)
+                    {
+                        if (planned.renamed.size) renames.set(Number(edit.id), planned.renamed);
+                        if (planned.body.customFields) { body.customFields = planned.body.customFields; before.customFields = planned.before.customFields; }
+                        if (planned.body.data) body.data = { ...(body.data ?? {}), ...planned.body.data };
+                        if (planned.before.data) before.data = { ...(before.data ?? {}), ...planned.before.data };
+                        changes.push(...planned.changes);
+                    }
+                }
+
                 // Обязательные, которые останутся пустыми после записи, — видно и в dryRun, до записи.
                 const stillMissing = vars.filter((v) => v.isRequired && !String(v.name).startsWith('__cw__'))
                     .filter((v) => {
@@ -472,41 +559,95 @@ export const createMappingTools = ({ client, state, tokenName, elicit, scopeOr, 
             if (errors.length) return fail(...errors);
             if (!plan.length) return ok({ note: 'менять нечего', ...(warnings.length ? { warnings } : {}) });
 
+            // Переименование меняет ключ поля (правило фронта: ключ — от группы и имени). Ссылки на прежний
+            // ключ в других шагах и условиях веток переписываются той же пачкой, чтобы маппинг не сбился.
+            const rewires = planRewires({ steps: [...full.values()], branches, renames });
+            const rewired = [];
+            for (const [id, r] of rewires.steps)
+            {
+                const step = full.get(id);
+                const p = plan.find((x) => x.id === id);
+                const stepName = step?.triggerAction?.label ?? `шаг ${id}`;
+                rewired.push({ id, step: stepName, fields: r.fields.map((f) => ({ field: f.field, before: f.before, after: f.after })) });
+                if (p)
+                {
+                    // Шаг и сам правится в пачке: его значения важнее, ссылки в них переписываются ниже.
+                    for (const [k, v] of Object.entries(r.data ?? {}))
+                    {
+                        if (p.body.data && k in p.body.data) continue;
+                        p.body.data = { ...(p.body.data ?? {}), [k]: v };
+                        p.before.data = { ...(p.before.data ?? {}), [k]: r.dataBefore[k] };
+                    }
+                    if (r.data3 && !p.body.data3) { p.body.data3 = r.data3; p.before.data3 = r.data3Before; }
+                    p.changes.push({ rewired: r.fields.map((f) => f.field) });
+                }
+                else
+                {
+                    plan.push({
+                        id, name: stepName,
+                        body: { ...(r.data ? { data: r.data } : {}), ...(r.data3 ? { data3: r.data3 } : {}) },
+                        before: { ...(r.dataBefore ? { data: r.dataBefore } : {}), ...(r.data3Before ? { data3: r.data3Before } : {}) },
+                        changes: [{ rewired: r.fields.map((f) => f.field) }],
+                        rewireOnly: true,
+                    });
+                }
+            }
+            if (renames.size)
+            {
+                // Значения, записанные этой же пачкой со ссылкой на прежний ключ, — тоже на новый.
+                for (const p of plan) if (p.body.data) p.body.data = rewriteDeep(p.body.data, renames);
+                // Сначала шаги с переименованием: новые ключи должны появиться раньше ссылок на них.
+                plan.sort((a, b) => Number(renames.has(b.id)) - Number(renames.has(a.id)) || Number(Boolean(a.rewireOnly)) - Number(Boolean(b.rewireOnly)));
+            }
+
             const reason = own(bundle.id) ? null : `связка ${bundle.id} «${bundle.title}» создана не в этой сессии`;
             const preview = {
                 bundle: { id: bundle.id, title: bundle.title },
-                willChange: plan.map((p) => ({ id: p.id, step: p.name, changes: p.changes, ...(p.missingRequired ? { missingRequiredAfter: p.missingRequired } : {}) })),
+                willChange: plan.filter((p) => !p.rewireOnly).map((p) => ({ id: p.id, step: p.name, changes: p.changes, ...(p.missingRequired ? { missingRequiredAfter: p.missingRequired } : {}) })),
+                ...(rewired.length || rewires.branches.length
+                    ? { rewired: {
+                        why: 'у переименованных полей новый ключ — ссылки на них в других шагах и ветках переписываются',
+                        steps: rewired,
+                        ...(rewires.branches.length ? { branches: rewires.branches.map((b) => ({ branchId: b.branchId, title: b.title })) } : {}),
+                    } }
+                    : {}),
                 ...(warnings.length ? { warnings } : {}),
             };
             const stop = await gate({
                 needed: Boolean(reason), dryRun, confirmed, preview,
-                message: `Изменить ${plan.length} шаг(ов) в ${reason}?\n` +
-                    plan.map((p) => `• ${p.id} ${p.name}: ${p.changes.length} изменений`).join('\n'),
+                message: `Изменить ${plan.length} шаг(ов)${rewires.branches.length ? ` и ${rewires.branches.length} ветк(и)` : ''} в ${reason}?\n` +
+                    plan.map((p) => `• ${p.id} ${p.name}: ${p.rewireOnly ? 'ссылки на переименованные поля' : `${p.changes.length} изменений`}`).join('\n'),
             });
             if (stop) return stop;
 
             const written = [];
+            const fault = async (what, why) => {
+                const restored = written.length ? await restore(written.map((w) => w.undo), scope) : [];
+                audit({ action: 'update_steps', bundleId: bundle.id, failedAt: what, error: why, restored });
+                return fail(`${what}: ${why}. ` +
+                    (written.length ? `Уже записанное возвращено: ${restored.map((r) => `${r.id}${r.error ? ` — не удалось: ${r.error}` : ''}`).join(', ')}` : 'Ничего не записано.'));
+            };
             for (const p of plan)
             {
                 const res = await client.call({ verb: 'PUT', path: '/bundle/data/:id', params: { id: p.id }, body: p.body, scope });
-                if (!res.ok)
-                {
-                    const why = explain(res, { what: 'запись шага', scope }).errors[0];
-                    const restored = written.length ? await restore(written.map((w) => ({ id: w.id, body: w.before })), scope) : [];
-                    audit({ action: 'update_steps', bundleId: bundle.id, failedAt: p.id, error: why, restored });
-                    return fail(`шаг ${p.id} (${p.name}): ${why}. ` +
-                        (written.length ? `Уже записанное возвращено: ${restored.map((r) => `${r.id}${r.error ? ` — не удалось: ${r.error}` : ''}`).join(', ')}` : 'Ничего не записано.'));
-                }
-                written.push(p);
+                if (!res.ok) return fault(`шаг ${p.id} (${p.name})`, explain(res, { what: 'запись шага', scope }).errors[0]);
+                written.push({ undo: { id: p.id, body: p.before } });
+            }
+            for (const b of rewires.branches)
+            {
+                const res = await client.call({ verb: 'PUT', path: '/bundle/:bundleId/branches/:id', params: { bundleId: bundle.id, id: b.branchId }, body: { condition: b.after }, scope });
+                if (!res.ok) return fault(`ветка ${b.branchId} (${b.title})`, explain(res, { what: 'запись условия ветки', scope }).errors[0]);
+                written.push({ undo: { branchId: b.branchId, bundleId: bundle.id, body: { condition: b.before } } });
             }
 
-            const entry = applies.put({ bundleId: bundle.id, before: plan.map((p) => ({ id: p.id, body: p.before })) });
-            audit({ action: 'update_steps', bundleId: bundle.id, applyId: entry.id, changes: plan.map((p) => ({ id: p.id, changes: p.changes })) });
+            const entry = applies.put({ bundleId: bundle.id, before: written.map((w) => w.undo) });
+            audit({ action: 'update_steps', bundleId: bundle.id, applyId: entry.id, changes: plan.map((p) => ({ id: p.id, changes: p.changes })), branches: rewires.branches.map((b) => b.branchId) });
 
-            const after = await readSteps(bundle.id, plan.map((p) => p.id));
+            const after = await readSteps(bundle.id, plan.filter((p) => !p.rewireOnly).map((p) => p.id));
             return ok({
                 applyId: entry.id,
                 steps: after,
+                ...(preview.rewired ? { rewired: preview.rewired } : {}),
                 ...(warnings.length ? { warnings } : {}),
                 note: 'Откатить — update_steps {bundleId, revert: applyId} в течение 30 минут.',
             });
