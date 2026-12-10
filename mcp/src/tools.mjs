@@ -480,7 +480,9 @@ export const createTools = ({ client, state = null, tokenName = 'default', elici
                 path: '/bundle/data',
                 query: {
                     filter: { id: { in: list } },
-                    expand: ['triggerAction.validation', ...(has(expand, 'samples') ? ['samples'] : []),
+                    // customFieldGroups и rowSections — группы статических кастом-полей (и пустые) и поля-массивы объектов.
+                    expand: ['triggerAction.validation', 'triggerAction.customFieldGroups', 'triggerAction.rowSections',
+                        ...(has(expand, 'samples') ? ['samples'] : []),
                         ...(has(expand, 'options') ? ['triggerAction.customVariablesSets'] : [])].join(','),
                 },
                 scope,

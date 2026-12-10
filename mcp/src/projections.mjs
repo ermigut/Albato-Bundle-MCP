@@ -5,6 +5,8 @@
 
 import { trim } from '@albato/mcp-core/shape';
 
+import { customFieldsView } from './customFields.mjs';
+
 import {
     BUNDLE_SOURCE, BUNDLE_STATUS, ERROR_HANDLING, EVENT_KIND, HISTORIC_RUN_STATUS, LAUNCH_MODE,
     STEP_STATUS, STEP_TYPE, eventStatus, label,
@@ -132,7 +134,10 @@ export const stepDetail = (step, { allFields = false, appTitle, stepTitle }) => 
     const vars = Array.isArray(ta.variables) ? ta.variables : [];
 
     const wizard = vars.filter(isWizardField);
-    const fields = vars.filter((v) => !isWizardField(v));
+    // Статические кастом-поля (заведённые человеком: входы и выходы кода, параметры запроса, поля ответа) —
+    // в своём блоке; динамические кастом-поля из API приложения остаются обычными полями.
+    const custom = customFieldsView(step);
+    const fields = vars.filter((v) => !isWizardField(v) && !custom?.hide.has(v.name));
     const filled = fields.filter((v) => v.value !== null && v.value !== undefined && v.value !== '');
     const shown = allFields ? fields : fields.filter((v) => filled.includes(v) || v.isRequired);
     const missingRequired = fields.filter((v) => v.isRequired && !filled.includes(v)).map((v) => v.name);
@@ -165,6 +170,7 @@ export const stepDetail = (step, { allFields = false, appTitle, stepTitle }) => 
                     label: wizard.find((w) => w.name === `${v.name}__label`)?.value ?? null,
                 }])) }
             : {}),
+        ...(custom?.view ?? {}),
         fields: shown.map(fieldBrief),
         fieldsTotal: fields.length,
         ...(allFields ? {} : { hiddenEmpty: fields.length - shown.length }),
