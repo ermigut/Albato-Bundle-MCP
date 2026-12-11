@@ -29,6 +29,7 @@ import { createMappingTools } from './mapping.mjs';
 import { CONNECTION_ACTIONS, createConnectionHandlers } from './connections.mjs';
 import { createTestingTools } from './testing.mjs';
 import { EXPORT_COLUMNS, createHistoryTools } from './history.mjs';
+import { LOOKUP_MAX_VALUES, LOOKUP_MODES, createLookup } from './lookup.mjs';
 import { createOptionTools } from './options.mjs';
 import { createBillingTools } from './billing.mjs';
 import { LINKED_TOOLS, withBundleLinks } from './links.mjs';
@@ -67,6 +68,10 @@ export const explain = (res, { what = 'запрос', scope = null } = {}) => {
     if (/Invalid Workspace/i.test(text)) return fail(`воркспейс не выбран или недоступен: ${text}`);
     if (res.status === 401) return fail(`токен не принят API (401): протух или с другого стенда. ${text}`);
 
+    // Временный сбой: клиент уже повторил запрос — пусть модель не ищет причину в данных.
+    const transient = res.status === 429 || res.status === 0 || res.status >= 500;
+    const tries = res.attempts > 1 ? `, попыток: ${res.attempts}` : '';
+    if (transient) return fail(`${what}: временный сбой API (HTTP ${res.status}${tries}) — повтори позже или реже. ${text}`);
     return fail(`${what}: HTTP ${res.status} — ${text}`);
 };
 
@@ -103,6 +108,7 @@ export const createTools = ({ client, state = null, tokenName = 'default', elici
 
     // Перезапуск упавших запусков и экспорт журнала.
     const history = createHistoryTools({ client, state, tokenName, elicit, scopeOr, explain, exportDir });
+    const lookup = createLookup({ client, scopeOr, explain, exportDir });
 
     // Раздел «Финансы»: тариф, тарифы, счета, оплаты, подбор тарифа — только чтение.
     const billing = createBillingTools({ client, explain, appTitle, baseUrl, warm: (partnerIds) => catalog.warm({ partnerIds }) });
@@ -283,11 +289,14 @@ export const createTools = ({ client, state = null, tokenName = 'default', elici
                 'Сводки без простыни записей. kind: "runs" — операции, транзакции, ошибки по периодам и топ ' +
                 'связок (detail — построчно связка × период); "errors" — ошибки журнала за период, сгруппированные ' +
                 'по тексту и по связкам (сервер сам листает журнал); "transactions" — транзакции за текущий ' +
-                'расчётный период и 24 часа; "export" — события за период в CSV/JSON (columns, format) для таблиц и графиков.',
+                'расчётный период и 24 часа; "export" — события за период в CSV/JSON (columns, format) для таблиц и графиков; ' +
+                '"lookup" — есть ли в журнале значения из списка (ID заказов, телефоны; ' + `до ${LOOKUP_MAX_VALUES}` + ') и дошли ли ' +
+                'их запуски до шага stepId успешно: сервер сам выбирает поиск по значению или проход по журналу, повторяет сбои и пишет файлы. Список большой — ' +
+                'ответ с jobId: вызывай снова с jobId, пока не done. Для этого не пиши скрипты и не перебирай get_logs.',
             inputSchema: {
                 type: 'object',
                 properties: {
-                    kind: { type: 'string', enum: ['runs', 'errors', 'transactions', 'export'] },
+                    kind: { type: 'string', enum: ['runs', 'errors', 'transactions', 'export', 'lookup'] },
                     ...SPACE,
                     bundleId: num('Только эта связка'),
                     groupId: num('errors: только связки группы'),
@@ -298,6 +307,17 @@ export const createTools = ({ client, state = null, tokenName = 'default', elici
                     status: num('export: фильтр журнала 0–5 (2 — с ошибками)'),
                     columns: { type: 'array', items: { type: 'string', enum: EXPORT_COLUMNS }, description: 'export: колонки' },
                     format: { type: 'string', enum: ['csv', 'json'], description: 'export: формат (csv)' },
+                    stepId: num('lookup: шаг связки (get_bundle_tree), успех которого проверять'),
+                    dataStepId: num('lookup scan: шаг, в данных которого искать значения (по умолчанию первый — триггер)'),
+                    targets: {
+                        type: 'array',
+                        items: { type: 'object', properties: { bundleId: { type: 'number' }, stepId: { type: 'number' }, dataStepId: { type: 'number' } }, required: ['bundleId'] },
+                        description: 'lookup: несколько связок разом, у каждой свой шаг',
+                    },
+                    mode: { type: 'string', enum: LOOKUP_MODES, description: 'lookup: auto (по оценке времени), search — поиск API на значение, scan — проход по журналу' },
+                    values: { type: 'array', items: { type: 'string' }, description: 'lookup: значения для поиска, от 3 символов' },
+                    valuesFile: str('lookup, локально: файл со значениями, по одному в строке (# — комментарий)'),
+                    jobId: str('lookup: продолжить задачу'),
                 },
                 required: ['kind'],
             },
@@ -809,8 +829,9 @@ export const createTools = ({ client, state = null, tokenName = 'default', elici
             });
         },
 
-        async logs_report({ kind, spaceId, bundleId, groupId, dateFrom, dateTo, groupBy, detail = false, status, columns, format } = {})
+        async logs_report({ kind, spaceId, bundleId, groupId, dateFrom, dateTo, groupBy, detail = false, status, columns, format, stepId, dataStepId, targets, values, valuesFile, jobId, mode } = {})
         {
+            if (kind === 'lookup') return lookup({ bundleId, stepId, dataStepId, targets, values, valuesFile, dateFrom, dateTo, jobId, mode });
             if (kind === 'export') return history.exportEvents({ spaceId, bundleId, status, dateFrom, dateTo, columns, format });
 
             const { scope, error } = await scopeOr(bundleId !== undefined ? { bundleId } : { spaceId });

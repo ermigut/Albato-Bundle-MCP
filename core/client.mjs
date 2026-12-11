@@ -5,6 +5,7 @@
  *  - ответы API завёрнуты в {success, data, errors}; сторона errors нужна модели дословно;
  *  - списки отдаются страницами и молча обрезаются — callAll выкачивает всё;
  *  - запросов в полёте не больше MAX_IN_FLIGHT на клиента;
+ *  - временные сбои (429, для GET ещё 5xx, сеть, таймаут) повторяются с паузой — до retries раз;
  *  - контекст запроса (воркспейс, спейс) — не забота ядра: наследник переопределяет
  *    contextFor(req) и возвращает заголовки. Ядро только ставит их и не держит место в
  *    очереди, пока контекст ищется (поиск сам ходит в API).
@@ -21,6 +22,21 @@ export const PER_PAGE_EXPANDED = 10;
 
 /** Запросов в полёте на клиента. */
 const MAX_IN_FLIGHT = 8;
+
+/** Временные ответы, на которые GET повторяется (429 — для любого глагола). */
+const RETRY_GET_STATUSES = new Set([500, 502, 503, 504]);
+
+/** Дольше паузы между попытками не ждём, даже если Retry-After просит больше. */
+const RETRY_MAX_WAIT_MS = 30_000;
+
+/** Retry-After: секунды или HTTP-дата → мс; нет или мусор → undefined. */
+export const parseRetryAfter = (value, now = Date.now()) => {
+    if (value === null || value === undefined || value === '') return undefined;
+    const seconds = Number(value);
+    if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+    const at = Date.parse(value);
+    return Number.isFinite(at) ? Math.max(0, at - now) : undefined;
+};
 
 export const readPagination = (headers) => {
     const num = (name) => {
@@ -59,8 +75,14 @@ export const flattenQuery = (query, prefix = '', out = []) => {
 
 export class AlbatoClient
 {
-    constructor({ baseUrl, token, fetchImpl = globalThis.fetch, timeoutMs = 30_000 })
+    constructor({
+        baseUrl, token, fetchImpl = globalThis.fetch, timeoutMs = 30_000,
+        retries = 3, retryBaseMs = 500, sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); }),
+    })
     {
+        this.retries = retries;
+        this.retryBaseMs = retryBaseMs;
+        this.sleep = sleep;
         if (!baseUrl) throw new Error('AlbatoClient: baseUrl обязателен');
         if (!token) throw new Error('AlbatoClient: token обязателен');
 
@@ -139,11 +161,39 @@ export class AlbatoClient
         };
     }
 
-    /** Контекст выбирается до очереди: его поиск сам ходит в API и места в ней не держит. */
+    /**
+     * Контекст выбирается до очереди: его поиск сам ходит в API и места в ней не держит.
+     * Временные сбои повторяются (retryDelay); пауза — вне очереди, место в ней не держит.
+     */
     async call(req)
     {
         const context = await this.contextFor(req);
-        return this.slot(() => this.send({ ...req, headers: { ...context, ...req.headers } }));
+        const full = { ...req, headers: { ...context, ...req.headers } };
+
+        for (let attempt = 1; ; attempt += 1)
+        {
+            const res = await this.slot(() => this.send(full));
+            const wait = this.retryDelay(res, req.verb, attempt);
+            if (wait === null) return attempt > 1 ? { ...res, attempts: attempt } : res;
+            await this.sleep(wait);
+        }
+    }
+
+    /**
+     * Через сколько мс повторить запрос, или null — не повторять.
+     * 429 — запрос не принят, повтор безопасен для любого глагола. Сеть, таймаут и 5xx — только
+     * для GET: запись могла дойти до бэка, повтор её задвоит.
+     */
+    retryDelay(res, verb, attempt)
+    {
+        if (res.ok || attempt > this.retries) return null;
+        const transient = res.status === 429
+            || (verb === 'GET' && (res.status === 0 || RETRY_GET_STATUSES.has(res.status)));
+        if (!transient) return null;
+
+        if (res.retryAfterMs !== undefined) return Math.min(res.retryAfterMs, RETRY_MAX_WAIT_MS);
+        const backoff = this.retryBaseMs * 2 ** (attempt - 1);
+        return Math.min(backoff + Math.floor(Math.random() * this.retryBaseMs), RETRY_MAX_WAIT_MS);
     }
 
     async send({ verb, path, params, body, query, headers = {} })
@@ -180,9 +230,11 @@ export class AlbatoClient
 
             if (!res.ok || parsed?.success === false)
             {
+                const retryAfterMs = parseRetryAfter(res.headers?.get?.('retry-after'));
                 return {
                     ok: false,
                     status: res.status,
+                    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
                     errors: normalizeErrors(parsed?.errors ?? parsed?.message ?? text.slice(0, 2000)),
                     raw: parsed ?? text,
                 };

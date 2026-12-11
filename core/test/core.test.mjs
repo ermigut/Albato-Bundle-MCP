@@ -60,3 +60,36 @@ test('env и токены: PowerShell-синтаксис и именованны
     assert.deepEqual(Object.keys(tokens), ['default', 'two']);
     assert.equal(tokens.two.baseUrl, 'https://b');
 });
+
+test('call: 429 и 5xx у GET повторяются с паузой, Retry-After учитывается; POST на 5xx не повторяется', async () => {
+    const waits = [];
+    const replies = [
+        new Response('{}', { status: 429, headers: { 'retry-after': '2' } }),
+        new Response('{}', { status: 503 }),
+        page([{ id: 1 }]),
+    ];
+    let n = 0;
+    const client = new AlbatoClient({ baseUrl: 'https://api.test', token: 't', retryBaseMs: 10,
+        sleep: async (ms) => { waits.push(ms); }, fetchImpl: async () => replies[n++] });
+
+    const res = await client.call({ verb: 'GET', path: '/bundle/events' });
+    assert.equal(res.ok, true);
+    assert.equal(res.attempts, 3);
+    assert.equal(waits[0], 2000);
+    assert.ok(waits[1] >= 20 && waits[1] < 30);
+
+    let posts = 0;
+    const writer = new AlbatoClient({ baseUrl: 'https://api.test', token: 't', sleep: async () => {},
+        fetchImpl: async () => { posts += 1; return new Response('{}', { status: 502 }); } });
+    const failed = await writer.call({ verb: 'POST', path: '/bundle', body: {} });
+    assert.equal(failed.ok, false);
+    assert.equal(posts, 1);
+
+    let gets = 0;
+    const down = new AlbatoClient({ baseUrl: 'https://api.test', token: 't', retries: 2, sleep: async () => {},
+        fetchImpl: async () => { gets += 1; throw new Error('ECONNRESET'); } });
+    const gone = await down.call({ verb: 'GET', path: '/bundle' });
+    assert.equal(gone.status, 0);
+    assert.equal(gone.attempts, 3);
+    assert.equal(gets, 3);
+});
