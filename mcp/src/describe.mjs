@@ -40,7 +40,7 @@ const TEXTS = {
         filterStatus: STATUS_REFERENCE.events.filterStatus,
         eventStatusMask: STATUS_REFERENCE.events.statusMask,
         order: 'get_logs (status 2 — ошибки) → withSteps → eventStepId (данные шага) → raw (сырой лог, если rawLogs включены).',
-        reports: 'Сводки — logs_report: runs (операции/транзакции/ошибки по периодам), errors (ошибки по тексту и связкам), transactions; export — события в CSV/JSON (columns: id, date, bundleId, bundle, event, status, error, stepId, stepError, version), локально файлом.',
+        reports: 'Сводки — logs_report: runs (операции/транзакции/ошибки по периодам), errors (ошибки по тексту и связкам), transactions; export — события в CSV/JSON (columns: id, date, bundleId, bundle, event, status, error, stepId, stepError, version), локально файлом; lookup — список значений (values или valuesFile) против журнала: найдено ли и успешен ли шаг stepId; mode: auto сам выбирает search (поиск API на значение, по подстроке) или scan (проход по журналу с точным совпадением в данных триггера или dataStepId — для длинных списков); targets — несколько связок; порциями по jobId, файлы — в папке задачи, прошлые не перезаписываются.',
         rerun: 'rerun — перезапуск упавших запусков с упавшего шага (отработавшие экшены не повторяются): events [{id, version}] из get_logs или bundleIds + период. Шаг с rerunning: true уже перезапущен — повторно не надо. Только запуски с данными и ошибкой; всегда превью и согласие — тратит транзакции. Сначала почини причину (подключение, поле), потом перезапускай.',
         sideEffect: 'Журнал с bundleId запоминает у связки выбранный фильтр статуса (как в интерфейсе) — данные связки это не меняет.',
     }),
