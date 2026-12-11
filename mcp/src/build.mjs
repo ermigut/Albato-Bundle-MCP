@@ -371,6 +371,7 @@ export const createBuildTools = ({ client, state, tokenName, elicit, scopeOr, ex
                     type: p.type,
                     branchId: p.branchId,
                     prevDataId: prevDataId ?? 0,
+                    level: p.level,
                     ...(p.credentialId ? { credentialId: p.credentialId } : {}),
                     ...(p.title ? { title: p.title } : {}),
                 };
@@ -797,6 +798,9 @@ export const planSteps = (steps, { steps: existing, branches, mainBranchId }, { 
             name: ta.name ?? `type ${type}`,
             kind: ta.instrument ? 'инструмент' : ta.isAction ? 'экшен' : 'триггер',
             branchId,
+            // level — как у фронта: триггер 0, дальше по одному; ветка без триггера (дочерняя или главная
+            // без него) начинается с 1. Позиция — на момент записи: шаги пачки пишутся по порядку.
+            level: position + (lane[0] && !isActionType(lane[0].type, catalog) ? 0 : 1),
             after: typeof prev === 'string' && prev.startsWith('#') ? `__auto${prev}` : prev,
             positionText: `${isMain ? 'главная ветка' : `ветка ${branchId}`}, позиция ${position}` +
                 (position === 0 ? '' : ` (после ${typeof prev === 'number' ? `шага ${prev}` : `«${prev}»`})`),

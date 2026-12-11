@@ -585,6 +585,9 @@ export const createTools = ({ client, state = null, tokenName = 'default', elici
             if (query || instruments)
             {
                 const tools = await catalog.instruments();
+                const toolsError = catalog.instrumentsError();
+                if (toolsError && instruments) return fail(`не удалось загрузить инструменты (/instruments): ${toolsError}`);
+                if (toolsError) out.instrumentsError = `инструменты не загрузились (/instruments): ${toolsError}`;
                 const needle = String(query ?? '').toLowerCase();
                 const matched = [...tools.values()]
                     .filter((i) => instruments || String(i.label).toLowerCase().includes(needle))

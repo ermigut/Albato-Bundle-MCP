@@ -114,6 +114,20 @@ test('planSteps: триггер первым, экшен по ref, «start» в 
 
     assert.deepEqual(errors, []);
     assert.deepEqual(items.map((i) => [i.name, i.after]), [['Update contact', 1], ['Filter', 'upd'], ['Branching', 2]]);
+    // level — как у фронта: триггер 0, upd 1, Filter 2, старый экшен 3, Branching 4.
+    assert.deepEqual(items.map((i) => i.level), [1, 2, 4]);
+});
+
+test('planSteps: level как у фронта — триггер 0, без триггера и в дочерней ветке с 1', () => {
+    const empty = { steps: [], branches: new Map([[1, { id: 1, parentBranchId: null }], [2, { id: 2, parentBranchId: 1 }]]), mainBranchId: 1 };
+
+    const noTrigger = planSteps([{ type: 1012 }, { type: 556 }], empty, { catalog });
+    assert.deepEqual(noTrigger.errors, []);
+    assert.deepEqual(noTrigger.items.map((i) => i.level), [1, 2]);
+
+    const withTrigger = planSteps([{ type: 23011 }, { type: 556 }, { type: 1012, branchId: 2 }, { type: 555, branchId: 2 }], empty, { catalog });
+    assert.deepEqual(withTrigger.errors, []);
+    assert.deepEqual(withTrigger.items.map((i) => i.level), [0, 1, 1, 2]);
 });
 
 test('planSteps: второй триггер, шаг после роутера, чужое подключение, неизвестный ref — ошибки до записи', () => {
