@@ -13,6 +13,7 @@ export const createCatalog = (client) => {
     const partners = new Map();
     const triggerActions = new Map();
     let instruments = null;
+    let instrumentsError = null;   // последний сбой /instruments: пустой Map из-за него — не «инструментов нет»
 
     const fill = async (ids, cache, path, idKey, fields, pick) => {
         const missing = [...new Set(ids.filter((id) => id !== null && id !== undefined).map(Number))]
@@ -34,7 +35,12 @@ export const createCatalog = (client) => {
     const loadInstruments = async () => {
         if (instruments) return instruments;
         const res = await client.callAll({ verb: 'GET', path: '/instruments' });
-        if (!res.ok) return new Map();
+        if (!res.ok)
+        {
+            instrumentsError = `${res.status ? `HTTP ${res.status}` : 'нет ответа'}: ${res.errors?.join('; ') || 'без текста'}`;
+            return new Map();
+        }
+        instrumentsError = null;
         instruments = new Map((res.data ?? []).map((i) => [Number(i.id), i]));
         return instruments;
     };
@@ -67,6 +73,9 @@ export const createCatalog = (client) => {
         },
 
         instruments: loadInstruments,
+
+        /** Почему список инструментов не загрузился (null — загрузился или ещё не запрашивали). */
+        instrumentsError: () => instrumentsError,
     };
 };
 
